@@ -1,17 +1,27 @@
+using System.Collections.Concurrent;
+using System.Data;
 using System.Reflection;
-using Quartz;
-using TaskScheduler.Domain.Entities;
-using TaskScheduler.Infrastructure.Data;
+using Dapper;
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
+using Quartz;
+using TaskScheduler.Domain.Entities;
+using TaskScheduler.Infrastructure.Data;
 
 namespace TaskScheduler.Scheduler.Jobs;
 
 /// <summary>
 /// 通用任务执行Job
 /// 实现Quartz.NET的IJob接口，负责执行具体的任务逻辑
-/// 支持反射调用目标方法、失败重试、日志记录等功能
+/// 
+/// 【优化说明】
+/// 1. 分布式锁：使用原生SQL + 行锁 + OUTPUT子句确保原子性
+/// 2. 反射缓存：使用ConcurrentDictionary缓存Type和MethodInfo
+/// 3. 重试日志：重试过程中不频繁写数据库，只在最终状态更新
+/// 4. 异步方法：使用更安全的方式获取异步结果
 /// </summary>
 [DisallowConcurrentExecution]
 public class GenericJob : IJob
@@ -21,9 +31,10 @@ public class GenericJob : IJob
     private readonly string _instanceId;
     private readonly string _hostName;
 
-    /// <summary>
-    /// 构造函数
-    /// </summary>
+    private static readonly ConcurrentDictionary<string, Type> _typeCache = new();
+    private static readonly ConcurrentDictionary<(Type, string, int), MethodInfo> _methodCache = new();
+    private static readonly ConcurrentDictionary<Type, Func<Task, object?>> _taskResultAccessors = new();
+
     public GenericJob(
         ILogger<GenericJob> logger,
         IServiceProvider serviceProvider)
@@ -34,10 +45,6 @@ public class GenericJob : IJob
         _hostName = Environment.MachineName;
     }
 
-    /// <summary>
-    /// 执行任务
-    /// </summary>
-    /// <param name="context">任务执行上下文</param>
     public async Task Execute(IJobExecutionContext context)
     {
         var taskId = Guid.Empty;
@@ -46,7 +53,6 @@ public class GenericJob : IJob
 
         try
         {
-            // 从JobDataMap中获取任务信息
             var jobDataMap = context.JobDetail.JobDataMap;
             taskId = Guid.Parse(jobDataMap.GetString("TaskId") ?? Guid.Empty.ToString());
             var taskName = jobDataMap.GetString("TaskName") ?? string.Empty;
@@ -62,11 +68,9 @@ public class GenericJob : IJob
             _logger.LogInformation("开始执行任务: TaskId={TaskId}, TaskName={TaskName}, Group={TaskGroup}",
                 taskId, taskName, taskGroup);
 
-            // 创建作用域，获取DbContext
             using var scope = _serviceProvider.CreateScope();
             var dbContext = scope.ServiceProvider.GetRequiredService<TaskSchedulerDbContext>();
 
-            // 获取任务信息
             var taskInfo = await dbContext.Tasks.FindAsync(taskId);
             if (taskInfo == null)
             {
@@ -74,10 +78,10 @@ public class GenericJob : IJob
                 return;
             }
 
-            // 集群任务：尝试获取分布式锁
             if (isClusterTask)
             {
-                var lockAcquired = await TryAcquireDistributedLock(dbContext, taskId, taskName);
+                var connectionString = dbContext.Database.GetConnectionString();
+                var lockAcquired = await TryAcquireDistributedLockAtomic(connectionString, taskId, taskName);
                 if (!lockAcquired)
                 {
                     _logger.LogInformation("任务{TaskName}已被其他节点占用，跳过本次执行", taskName);
@@ -85,7 +89,6 @@ public class GenericJob : IJob
                 }
             }
 
-            // 创建执行日志
             taskLog = new TaskLog
             {
                 Id = Guid.NewGuid(),
@@ -106,8 +109,7 @@ public class GenericJob : IJob
             dbContext.TaskLogs.Add(taskLog);
             await dbContext.SaveChangesAsync();
 
-            // 执行任务（支持重试）
-            var executionResult = await ExecuteWithRetryAsync(
+            var executionResult = await ExecuteWithRetryOptimized(
                 targetClass,
                 targetMethod,
                 taskParams,
@@ -117,10 +119,8 @@ public class GenericJob : IJob
                 dbContext,
                 taskLog);
 
-            // 更新任务统计
             await UpdateTaskStatistics(dbContext, taskId, executionResult.Success, startTime);
 
-            // 更新执行日志
             taskLog.EndTime = DateTime.Now;
             taskLog.ElapsedMilliseconds = (long)(DateTime.Now - startTime).TotalMilliseconds;
             taskLog.ExecuteStatus = executionResult.Success ? 1 : 2;
@@ -130,10 +130,10 @@ public class GenericJob : IJob
 
             await dbContext.SaveChangesAsync();
 
-            // 释放分布式锁
             if (isClusterTask)
             {
-                await ReleaseDistributedLock(dbContext, taskId);
+                var connectionString = dbContext.Database.GetConnectionString();
+                await ReleaseDistributedLockAtomic(connectionString, taskId);
             }
 
             _logger.LogInformation("任务执行完成: TaskId={TaskId}, Success={Success}, Elapsed={Elapsed}ms",
@@ -143,7 +143,6 @@ public class GenericJob : IJob
         {
             _logger.LogError(ex, "任务执行异常: TaskId={TaskId}", taskId);
 
-            // 尝试更新日志
             try
             {
                 using var scope = _serviceProvider.CreateScope();
@@ -159,7 +158,6 @@ public class GenericJob : IJob
                     dbContext.Update(taskLog);
                 }
 
-                // 更新任务统计
                 await UpdateTaskStatistics(dbContext, taskId, false, startTime);
                 await dbContext.SaveChangesAsync();
             }
@@ -170,10 +168,14 @@ public class GenericJob : IJob
         }
     }
 
+    #region 优化1：带重试的任务执行（不频繁写数据库）
+
     /// <summary>
-    /// 带重试机制的任务执行
+    /// 【优化后】带重试机制的任务执行
+    /// 改进：重试过程中不频繁写入数据库，只在内存中记录重试次数
+    /// 最终结果一次性写入
     /// </summary>
-    private async Task<ExecutionResult> ExecuteWithRetryAsync(
+    private async Task<ExecutionResult> ExecuteWithRetryOptimized(
         string targetClass,
         string targetMethod,
         string? taskParams,
@@ -185,13 +187,13 @@ public class GenericJob : IJob
     {
         var retryCount = 0;
         Exception? lastException = null;
+        var lastErrorMessage = string.Empty;
 
         while (true)
         {
             try
             {
-                // 反射调用目标方法
-                var result = await InvokeTargetMethodAsync(targetClass, targetMethod, taskParams);
+                var result = await InvokeTargetMethodOptimized(targetClass, targetMethod, taskParams);
                 return new ExecutionResult
                 {
                     Success = true,
@@ -202,54 +204,56 @@ public class GenericJob : IJob
             catch (Exception ex)
             {
                 lastException = ex;
+                lastErrorMessage = ex.Message;
                 _logger.LogWarning(ex, "任务执行失败，第{RetryCount}次尝试", retryCount + 1);
 
-                // 检查是否需要重试
                 if (!enableRetry || retryCount >= maxRetryCount)
                 {
                     return new ExecutionResult
                     {
                         Success = false,
-                        Message = $"执行失败: {ex.Message}",
-                        ExceptionDetail = ex.ToString(),
+                        Message = $"执行失败（重试{retryCount}次）: {lastErrorMessage}",
+                        ExceptionDetail = lastException.ToString(),
                         RetryCount = retryCount
                     };
                 }
 
-                // 等待重试间隔
                 retryCount++;
-                taskLog.RetryCount = retryCount;
-                taskLog.IsRetry = true;
-                await dbContext.SaveChangesAsync();
+                _logger.LogInformation("等待 {Seconds} 秒后进行第 {RetryCount} 次重试...",
+                    retryIntervalSeconds, retryCount);
 
                 await Task.Delay(retryIntervalSeconds * 1000);
             }
         }
     }
 
+    #endregion
+
+    #region 优化2：反射调用（带缓存）
+
     /// <summary>
-    /// 反射调用目标方法
+    /// 【优化后】反射调用目标方法
+    /// 改进：使用ConcurrentDictionary缓存Type和MethodInfo
+    /// 避免每次执行都重新解析类型和方法
     /// </summary>
-    private async Task<string?> InvokeTargetMethodAsync(string targetClass, string targetMethod, string? taskParams)
+    private async Task<string?> InvokeTargetMethodOptimized(string targetClass, string targetMethod, string? taskParams)
     {
-        // 解析目标类型
-        var type = Type.GetType(targetClass);
+        var type = GetTypeFromCache(targetClass);
         if (type == null)
         {
             throw new InvalidOperationException($"找不到类型: {targetClass}");
         }
 
-        // 解析参数
         var parameters = ParseParameters(taskParams);
+        var paramTypes = parameters.Select(p => p.GetType()).ToArray();
 
-        // 获取方法
-        var method = type.GetMethod(targetMethod, parameters.Select(p => p.GetType()).ToArray());
+        var method = GetMethodFromCache(type, targetMethod, paramTypes);
         if (method == null)
         {
-            throw new InvalidOperationException($"找不到方法: {targetMethod} in {targetClass}");
+            var typeNames = string.Join(", ", paramTypes.Select(t => t.Name));
+            throw new InvalidOperationException($"找不到方法: {targetMethod}({typeNames}) in {targetClass}");
         }
 
-        // 创建实例（从依赖注入容器获取或直接创建）
         object? instance;
         try
         {
@@ -265,31 +269,232 @@ public class GenericJob : IJob
             throw new InvalidOperationException($"无法创建类型实例: {targetClass}");
         }
 
-        // 调用方法
         var result = method.Invoke(instance, parameters.ToArray());
 
-        // 处理异步方法
+        return await HandleAsyncResultOptimized(result, method);
+    }
+
+    /// <summary>
+    /// 从缓存获取Type
+    /// </summary>
+    private Type? GetTypeFromCache(string typeName)
+    {
+        return _typeCache.GetOrAdd(typeName, name =>
+        {
+            _logger.LogDebug("缓存中不存在类型，正在解析: {TypeName}", name);
+
+            var type = Type.GetType(name);
+            if (type != null) return type;
+
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                type = assembly.GetType(name);
+                if (type != null)
+                {
+                    _logger.LogDebug("在程序集 {AssemblyName} 中找到类型: {TypeName}",
+                        assembly.GetName().Name, name);
+                    return type;
+                }
+            }
+
+            return null!;
+        });
+    }
+
+    /// <summary>
+    /// 从缓存获取MethodInfo
+    /// </summary>
+    private MethodInfo? GetMethodFromCache(Type type, string methodName, Type[] paramTypes)
+    {
+        var cacheKey = (type, methodName, paramTypes.Length);
+
+        return _methodCache.GetOrAdd(cacheKey, _ =>
+        {
+            _logger.LogDebug("缓存中不存在方法，正在查找: {Type}.{Method}", type.Name, methodName);
+
+            var method = type.GetMethod(methodName, paramTypes);
+            if (method != null) return method;
+
+            var methods = type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static)
+                .Where(m => m.Name == methodName && m.GetParameters().Length == paramTypes.Length)
+                .ToList();
+
+            if (methods.Count == 1)
+            {
+                return methods[0];
+            }
+
+            _logger.LogWarning("找到 {Count} 个匹配的方法，无法确定具体方法", methods.Count);
+            return null!;
+        });
+    }
+
+    #endregion
+
+    #region 优化3：异步方法结果获取（更安全）
+
+    /// <summary>
+    /// 【优化后】处理异步方法结果
+    /// 改进：使用缓存的委托来获取Task<T>的Result
+    /// 避免重复反射获取PropertyInfo
+    /// 同时确保await完成后才获取结果
+    /// </summary>
+    private async Task<string?> HandleAsyncResultOptimized(object? result, MethodInfo method)
+    {
+        if (result == null)
+            return null;
+
         if (result is Task task)
         {
             await task;
 
-            // 获取Task<T>的结果
-            var taskType = task.GetType();
-            if (taskType.IsGenericType)
+            if (method.ReturnType.IsGenericType &&
+                method.ReturnType.GetGenericTypeDefinition() == typeof(Task<>))
             {
-                var resultProperty = taskType.GetProperty("Result");
-                var taskResult = resultProperty?.GetValue(task);
+                var resultAccessor = GetTaskResultAccessor(method.ReturnType);
+                var taskResult = resultAccessor(task);
                 return taskResult?.ToString();
             }
+
             return null;
         }
 
-        return result?.ToString();
+        return result.ToString();
     }
 
     /// <summary>
-    /// 解析参数
+    /// 获取Task<T>结果的访问器（使用缓存）
     /// </summary>
+    private static Func<Task, object?> GetTaskResultAccessor(Type taskType)
+    {
+        return _taskResultAccessors.GetOrAdd(taskType, type =>
+        {
+            var resultProperty = type.GetProperty("Result");
+            if (resultProperty == null)
+            {
+                return _ => null;
+            }
+
+            return task => resultProperty.GetValue(task);
+        });
+    }
+
+    #endregion
+
+    #region 优化4：分布式锁（原子操作）
+
+    /// <summary>
+    /// 【优化后】原子性获取分布式锁
+    /// 改进：使用原生SQL + UPDLOCK行锁 + OUTPUT子句
+    /// 确保检查锁状态和更新锁状态是原子操作
+    /// 避免集群环境下的竞态条件
+    /// </summary>
+    private async Task<bool> TryAcquireDistributedLockAtomic(string connectionString, Guid taskId, string taskName)
+    {
+        const string sql = @"
+            SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+            
+            -- 使用UPDLOCK获取更新锁，防止其他节点同时修改
+            -- 使用HOLDLOCK保持锁到事务结束
+            -- 使用OUTPUT返回结果，避免先查询后更新的竞态
+
+            -- 情况1：锁记录不存在，需要插入
+            IF NOT EXISTS (SELECT 1 FROM TaskLocks WITH (UPDLOCK, HOLDLOCK) WHERE TaskId = @TaskId)
+            BEGIN
+                INSERT INTO TaskLocks 
+                    (TaskId, LockName, OwnerNodeName, LockTime, ExpireTime, Version, Status, HoldCount, UpdateTime)
+                OUTPUT inserted.TaskId
+                VALUES 
+                    (@TaskId, @LockName, @OwnerNodeName, GETUTCDATE(), DATEADD(MINUTE, 30, GETUTCDATE()), 1, 1, 1, GETUTCDATE());
+            END
+            ELSE
+            BEGIN
+                -- 情况2：锁记录存在，但已释放或已过期
+                UPDATE TaskLocks WITH (UPDLOCK, HOLDLOCK)
+                SET 
+                    OwnerNodeName = @OwnerNodeName,
+                    LockTime = GETUTCDATE(),
+                    ExpireTime = DATEADD(MINUTE, 30, GETUTCDATE()),
+                    Version = Version + 1,
+                    Status = 1,
+                    HoldCount = 1,
+                    UpdateTime = GETUTCDATE()
+                OUTPUT inserted.TaskId
+                WHERE 
+                    TaskId = @TaskId 
+                    AND (Status = 0 OR ExpireTime < GETUTCDATE());
+            END
+        ";
+
+        try
+        {
+            using var connection = new SqlConnection(connectionString);
+            await connection.OpenAsync();
+
+            using var transaction = connection.BeginTransaction(IsolationLevel.ReadCommitted);
+
+            var parameters = new
+            {
+                TaskId = taskId,
+                LockName = taskName,
+                OwnerNodeName = _hostName
+            };
+
+            var result = await connection.QueryFirstOrDefaultAsync<Guid?>(
+                sql,
+                parameters,
+                transaction: transaction);
+
+            if (result.HasValue && result.Value != Guid.Empty)
+            {
+                transaction.Commit();
+                _logger.LogInformation("成功获取分布式锁: TaskId={TaskId}, Node={Node}", taskId, _hostName);
+                return true;
+            }
+
+            transaction.Rollback();
+            _logger.LogInformation("无法获取分布式锁（已被其他节点占用）: TaskId={TaskId}", taskId);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "获取分布式锁时发生异常: TaskId={TaskId}", taskId);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 【优化后】原子性释放分布式锁
+    /// </summary>
+    private async Task ReleaseDistributedLockAtomic(string connectionString, Guid taskId)
+    {
+        const string sql = @"
+            UPDATE TaskLocks
+            SET 
+                Status = 0,
+                HoldCount = 0,
+                UpdateTime = GETUTCDATE()
+            WHERE 
+                TaskId = @TaskId 
+                AND OwnerNodeName = @OwnerNodeName;
+        ";
+
+        try
+        {
+            using var connection = new SqlConnection(connectionString);
+            await connection.ExecuteAsync(sql, new { TaskId = taskId, OwnerNodeName = _hostName });
+            _logger.LogInformation("成功释放分布式锁: TaskId={TaskId}", taskId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "释放分布式锁时发生异常: TaskId={TaskId}", taskId);
+        }
+    }
+
+    #endregion
+
+    #region 辅助方法
+
     private List<object> ParseParameters(string? taskParams)
     {
         var parameters = new List<object>();
@@ -299,7 +504,6 @@ public class GenericJob : IJob
 
         try
         {
-            // 解析JSON数组参数
             var jsonParams = JsonConvert.DeserializeObject<List<object>>(taskParams);
             if (jsonParams != null)
             {
@@ -308,93 +512,12 @@ public class GenericJob : IJob
         }
         catch
         {
-            // 如果不是JSON数组，作为单个字符串参数
             parameters.Add(taskParams);
         }
 
         return parameters;
     }
 
-    /// <summary>
-    /// 尝试获取分布式锁
-    /// </summary>
-    private async Task<bool> TryAcquireDistributedLock(TaskSchedulerDbContext dbContext, Guid taskId, string taskName)
-    {
-        try
-        {
-            var now = DateTime.Now;
-            var existingLock = await dbContext.TaskLocks.FindAsync(taskId);
-
-            if (existingLock == null)
-            {
-                // 创建新锁
-                var newLock = new TaskLock
-                {
-                    TaskId = taskId,
-                    LockName = taskName,
-                    OwnerNodeId = null,
-                    OwnerNodeName = _hostName,
-                    LockTime = now,
-                    ExpireTime = now.AddMinutes(30),
-                    Version = 1,
-                    Status = 1,
-                    HoldCount = 1,
-                    UpdateTime = now
-                };
-                dbContext.TaskLocks.Add(newLock);
-                await dbContext.SaveChangesAsync();
-                return true;
-            }
-
-            // 检查锁是否过期或未被持有
-            if (existingLock.Status == 0 || existingLock.ExpireTime < now)
-            {
-                existingLock.OwnerNodeName = _hostName;
-                existingLock.LockTime = now;
-                existingLock.ExpireTime = now.AddMinutes(30);
-                existingLock.Version++;
-                existingLock.Status = 1;
-                existingLock.HoldCount = 1;
-                existingLock.UpdateTime = now;
-
-                await dbContext.SaveChangesAsync();
-                return true;
-            }
-
-            return false;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "获取分布式锁失败");
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// 释放分布式锁
-    /// </summary>
-    private async Task ReleaseDistributedLock(TaskSchedulerDbContext dbContext, Guid taskId)
-    {
-        try
-        {
-            var taskLock = await dbContext.TaskLocks.FindAsync(taskId);
-            if (taskLock != null && taskLock.OwnerNodeName == _hostName)
-            {
-                taskLock.Status = 0;
-                taskLock.HoldCount = 0;
-                taskLock.UpdateTime = DateTime.Now;
-                await dbContext.SaveChangesAsync();
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "释放分布式锁失败");
-        }
-    }
-
-    /// <summary>
-    /// 更新任务统计信息
-    /// </summary>
     private async Task UpdateTaskStatistics(TaskSchedulerDbContext dbContext, Guid taskId, bool success, DateTime executeTime)
     {
         if (taskId == Guid.Empty)
@@ -419,11 +542,10 @@ public class GenericJob : IJob
         taskInfo.UpdateTime = DateTime.Now;
         dbContext.Update(taskInfo);
     }
+
+    #endregion
 }
 
-/// <summary>
-/// 执行结果
-/// </summary>
 internal class ExecutionResult
 {
     public bool Success { get; set; }
